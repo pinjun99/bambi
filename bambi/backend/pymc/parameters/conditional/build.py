@@ -242,6 +242,24 @@ def _build_group_specific(
     model: pm.Model,
 ) -> pt.Variable:
     terms = parameter_info.group_specific_terms
+    parameter = parameter_info.parameter
+    for term_info in terms:
+        term = term_info.term
+        if term.prior is None or not term.prior.zero_sum:
+            continue
+        if term.is_intercept:
+            matches = parameter.intercept_term is not None
+        else:
+            matches = any(
+                common.term.term.name == term.expr_name
+                and np.array_equal(common.term.data, term.predictor)
+                for common in parameter_info.common_terms
+            )
+        if not matches:
+            raise ValueError(
+                f"Zero-sum prior for '{term.label}' requires a matching population-level term."
+            )
+
     contribution_dims = ("__obs__",)
 
     contribution_dims += tuple(coords_for_coefficients(param_spec, model))

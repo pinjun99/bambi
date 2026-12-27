@@ -24,6 +24,12 @@ class Prior:
         By default (`None`), common terms use centered coefficients and group-specific terms
         inherit `Model.noncentered`. The `R2D2` and `R2D2M2` block priors default to `True`
         for all selected terms.
+    zero_sum : bool, optional
+        Constrain group-specific Normal or StudentT deviations to sum to zero over fitted groups.
+        Defaults to False. Requires a matching population-level term and a prior with zero
+        location and parameters shared across groups. The constraint induces dependence between
+        fitted groups while preserving each group's marginal scale. It is independent of
+        ``noncentered``.
     kwargs : dict
         Optional keywords specifying the parameters of the named distribution.
 
@@ -66,13 +72,16 @@ class Prior:
     ... )
     """
 
-    def __init__(self, name, auto_scale=False, dist=None, noncentered=None, **kwargs):
+    def __init__(
+        self, name, auto_scale=False, dist=None, noncentered=None, *, zero_sum=False, **kwargs
+    ):
         self.name = name
         self.auto_scale = auto_scale
         self.args = {}
         self.update(**kwargs)
         self.dist = dist
         self.noncentered = noncentered
+        self.zero_sum = zero_sum
 
     def update(self, **kwargs):
         """Update the arguments of the prior with additional arguments
@@ -122,6 +131,8 @@ class Prior:
         args = dict(self.args)
         if self.noncentered is not None:
             args["noncentered"] = self.noncentered
+        if self.zero_sum:
+            args["zero_sum"] = self.zero_sum
 
         lines = [textwrap.fill(self.name + "(", width=width, break_on_hyphens=False)]
         for index, (name, value) in enumerate(args.items()):
@@ -154,6 +165,8 @@ class Prior:
 
         if self.noncentered is not None:
             args.append(f"noncentered: {self.noncentered}")
+        if self.zero_sum:
+            args.append("zero_sum: True")
         return f"{self.name}({', '.join(args)})"
 
     def __str__(self):
@@ -169,6 +182,8 @@ class Prior:
 
         if self.noncentered is not None:
             args.append(f"noncentered={self.noncentered!r}")
+        if self.zero_sum:
+            args.append("zero_sum=True")
 
         for name, value in self.args.items():
             if isinstance(value, np.ndarray):

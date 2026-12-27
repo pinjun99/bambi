@@ -100,7 +100,7 @@ class GroupSpecificTerm(BaseTerm):  # pylint: disable=too-many-instance-attribut
         assert isinstance(value, VALID_PRIORS), f"Prior must be one of {VALID_PRIORS}"
         if isinstance(value, Prior):
             any_hyperprior = any(isinstance(x, (Param, Prior)) for x in value.args.values())
-            if not any_hyperprior:
+            if not any_hyperprior and not value.zero_sum:
                 raise ValueError("Prior for group-specific terms must have hyperpriors")
         self._prior = value
 

@@ -37,7 +37,7 @@ from bambi.backend.pymc.parameters.conditional import (
     make_conditional_info,
 )
 from bambi.backend.pymc.terms import build_potentials, build_response_term
-from bambi.backend.pymc.terms.coefs import ZeroSumStudentTTransform
+from bambi.backend.pymc.terms.coefs import ZeroSumGroupTransform
 from bambi.backend.pymc.terms.response import (
     build_new_response_data,
     build_response_prediction_variables,
@@ -308,7 +308,7 @@ class PyMCModel:
             for label in offset_terms:
                 coefficient = model[label]
                 transform = model.rvs_to_transforms[coefficient]
-                if isinstance(transform, ZeroSumStudentTTransform):
+                if isinstance(transform, ZeroSumGroupTransform):
                     offset = transform.standardize(coefficient, *coefficient.owner.inputs)
                 else:
                     offset = transform.forward(coefficient, *coefficient.owner.inputs)

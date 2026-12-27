@@ -48,6 +48,8 @@ def build_coefficient(
     term, term_coords: Coords, response_coords: Coords, model: pm.Model, offset=None
 ) -> pt.Variable:
     """Build the prior for an intercept or a common coefficient outside a block."""
+    if term.prior.zero_sum:
+        raise ValueError("zero_sum=True is only supported for group-specific coefficients.")
     coords = term_coords | response_coords
     param_shape = tuple(len(coord) for coord in coords.values())
     dist = get_distribution_from_prior(term.prior)

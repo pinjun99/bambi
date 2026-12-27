@@ -3,6 +3,7 @@
 import numpy as np
 import pymc as pm
 import pytensor.tensor as pt
+from pymc.distributions.continuous import get_tau_sigma
 from pymc.distributions.dist_math import check_parameters
 from pymc.distributions.transforms import ZeroSumTransform
 
@@ -24,52 +25,132 @@ NONCENTERED_DISTRIBUTIONS = {
     "SkewStudentT": pm.SkewStudentT,
 }
 
-ZERO_SUM_STUDENT_T = "ZeroSumStudentT"
+ZERO_SUM_GROUP = "ZeroSumGroup"
 
 
-class ZeroSumStudentTTransform(ZeroSumTransform):
-    """Use standardized, orthonormal contrasts as the sampling coordinates."""
+class ZeroSumGroupTransform(ZeroSumTransform):
+    """Use orthonormal contrasts across the fitted groups."""
 
-    name = "zerosum_locscale"
-
-    def __init__(self):
-        super().__init__((-1,))
+    def __init__(self, factor_ndim, noncentered):
+        super().__init__((0,))
+        self.factor_ndim = factor_ndim
+        self.noncentered = noncentered
 
     def standardize(self, value, *inputs):
-        return value / inputs[2]
+        return value / inputs[1]
 
     def forward(self, value, *inputs):
-        return super().forward(self.standardize(value, *inputs))
+        if self.noncentered:
+            value = self.standardize(value, *inputs)
+        flattened = value.reshape((-1, *value.shape[self.factor_ndim :]))
+        return super().forward(flattened, *inputs)
 
     def backward(self, value, *inputs):
-        return super().backward(value) * inputs[2]
+        contrasts = super().backward(value, *inputs)
+        if self.noncentered:
+            contrasts = contrasts * inputs[1]
+        return contrasts.reshape((*inputs[2], *value.shape[1:]))
 
     def log_jac_det(self, value, *inputs):
-        return (inputs[3] - 1) * pt.log(inputs[2])
+        if self.noncentered:
+            return value.shape[0] * pt.sum(pt.log(inputs[1]))
+        return value.sum().zeros_like()
 
 
-def zero_sum_student_t_dist(nu, sigma, groups, size):
-    # A common chi-square draw makes every projection of the Gaussian vector Student-T.
-    normal = pm.ZeroSumNormal.dist(support_shape=(groups,), size=size)
-    radial = pm.ChiSquared.dist(nu, size=size)
-    # Centering a unit Gaussian gives each group variance (G - 1) / G.
-    return sigma * normal * pt.sqrt(nu / ((1 - 1 / groups) * radial))[..., None]
-
-
-def zero_sum_student_t_logp(value, nu, sigma, groups):
-    # On its (G - 1)-dimensional support the prior is an isotropic multivariate Student-T.
-    contrasts = groups - 1
+def zero_sum_group_dist(sigma, group_shape, *args):
+    *degrees, _size = args
+    groups = pt.prod(group_shape)
+    normal = pm.ZeroSumNormal.dist(support_shape=(groups,), size=sigma.shape)
+    # Rescale the projected Gaussian to give every group the requested marginal scale.
     scale = sigma / pt.sqrt(1 - 1 / groups)
-    radius_squared = pt.sum(pt.square(value / scale), axis=-1)
-    logp = (
-        pt.gammaln((nu + contrasts) / 2)
-        - pt.gammaln(nu / 2)
-        - contrasts * (pt.log(nu * np.pi) / 2 + pt.log(scale))
-        - (nu + contrasts) / 2 * pt.log1p(radius_squared / nu)
-    )
+    if degrees:
+        (nu,) = degrees
+        scale = scale * pt.sqrt(nu / pm.ChiSquared.dist(nu, size=sigma.shape))
+    return pt.moveaxis(normal * scale[..., None], -1, 0).reshape((*group_shape, *sigma.shape))
+
+
+def zero_sum_group_logp(value, sigma, group_shape, *degrees):
+    groups = pt.prod(group_shape)
+    contrasts = groups - 1
+    axes = tuple(range(value.ndim - sigma.ndim))
+    scale = sigma / pt.sqrt(1 - 1 / groups)
+    radius_squared = pt.sum(pt.square(value / scale), axis=axes)
+    if degrees:
+        (nu,) = degrees
+        logp = (
+            pt.gammaln((nu + contrasts) / 2)
+            - pt.gammaln(nu / 2)
+            - contrasts * (pt.log(nu * np.pi) / 2 + pt.log(scale))
+            - (nu + contrasts) / 2 * pt.log1p(radius_squared / nu)
+        )
+        logp = check_parameters(logp, nu > 0, msg="nu > 0")
+    else:
+        logp = -contrasts * (np.log(2 * np.pi) / 2 + pt.log(scale)) - radius_squared / 2
     atol = 1e-9 if value.dtype == "float64" else 1e-4
-    logp = pt.switch(pt.isclose(value.mean(axis=-1), 0, atol=atol), logp, -np.inf)
-    return check_parameters(logp, nu > 0, sigma > 0, msg="nu > 0, sigma > 0")
+    logp = pt.switch(pt.isclose(value.mean(axis=axes), 0, atol=atol), logp, -np.inf)
+    return check_parameters(logp.sum(), sigma > 0, msg="sigma > 0")
+
+
+def build_zero_sum_group(prior, label, kwargs, dims, shape, factor_ndim, noncentered, model):
+    message = f"Zero-sum prior for '{label}'"
+    if prior.dist is not None or prior.name not in ("Normal", "StudentT"):
+        raise ValueError(f"{message} requires a built-in Normal or StudentT prior.")
+    if np.prod(shape[:factor_ndim]) < 2:
+        raise ValueError(f"{message} requires at least two fitted groups.")
+
+    mu = kwargs.get("mu", 0)
+    if isinstance(mu, pt.Variable) or np.any(mu != 0):
+        raise ValueError(f"{message} requires a fixed zero location.")
+
+    student_t = prior.name == "StudentT"
+    precision = "lam" if student_t else "tau"
+    allowed = {"mu", "sigma", precision}
+    if student_t:
+        allowed.add("nu")
+        if "nu" not in kwargs:
+            raise ValueError(f"{message} requires StudentT degrees of freedom (nu).")
+    unsupported = kwargs.keys() - allowed
+    if unsupported:
+        raise ValueError(f"{message} received unsupported arguments {sorted(unsupported)}.")
+
+    scale_arg = kwargs.get("sigma", kwargs.get(precision))
+    use_offsets = noncentered and isinstance(scale_arg, pt.TensorVariable)
+    _, sigma = get_tau_sigma(kwargs.get(precision), kwargs.get("sigma"))
+    params = [sigma]
+    if student_t:
+        params.append(pt.as_tensor_variable(kwargs["nu"]))
+
+    batch_shape = shape[factor_ndim:]
+    for index, param in enumerate(params):
+        group_ndim = max(0, param.ndim - len(batch_shape))
+        if not all(param.type.broadcastable[:group_ndim]):
+            raise ValueError(
+                f"{message} requires scale and degrees of freedom shared across groups."
+            )
+        params[index] = pt.broadcast_to(param.squeeze(axis=tuple(range(group_ndim))), batch_shape)
+
+    sigma, *degrees = params
+    group_shape = np.asarray(shape[:factor_ndim], dtype="int64")
+    batch_dims = [f"b{i}" for i in range(len(batch_shape))]
+    batch_axes = ",".join(batch_dims)
+    output_axes = ",".join([*(f"g{i}" for i in range(factor_ndim)), *batch_dims])
+    signature = f"({batch_axes}),(f)" + (f",({batch_axes})" if student_t else "")
+    with model:
+        rv = pm.CustomDist(
+            label,
+            sigma,
+            group_shape,
+            *degrees,
+            dist=zero_sum_group_dist,
+            logp=zero_sum_group_logp,
+            signature=f"{signature}->({output_axes})",
+            class_name=ZERO_SUM_GROUP,
+            dims=dims,
+            transform=ZeroSumGroupTransform(factor_ndim, use_offsets),
+        )
+    if use_offsets:
+        model.__bambi_attrs__["offset_terms"].append(label)
+    return rv
 
 
 def align_prior_arg(value: np.ndarray, shape: tuple[int, ...], group_specific=False) -> np.ndarray:
@@ -162,34 +243,10 @@ def build_distribution(
             kwargs[name] = align_prior_arg(value, shape, group_specific=bool(dims_factor))
 
     effective_noncentered = prior.noncentered if prior.noncentered is not None else noncentered
-    # This constraint applies to scalar effects with one grouping axis and shared parameters.
-    if (
-        effective_noncentered
-        and prior.name == "StudentT"
-        and prior.dist is None
-        and len(dims_factor) == 1
-        and dims == dims_factor
-        and shape[0] > 1
-        and kwargs.keys() in ({"nu", "sigma"}, {"mu", "nu", "sigma"})
-        and isinstance(kwargs["sigma"], pt.TensorVariable)
-        and kwargs["sigma"].ndim == np.ndim(kwargs["nu"]) == 0
-        and not isinstance(kwargs.get("mu"), pt.Variable)
-        and np.ndim(kwargs.get("mu", 0)) == 0
-        and kwargs.get("mu", 0) == 0
-    ):
-        with model:
-            rv = pm.CustomDist(
-                label,
-                kwargs["nu"],
-                kwargs["sigma"],
-                shape[0],
-                dist=zero_sum_student_t_dist,
-                logp=zero_sum_student_t_logp,
-                signature="(),(),()->(g)",
-                class_name=ZERO_SUM_STUDENT_T,
-                dims=dims,
-                transform=ZeroSumStudentTTransform(),
-            )
-        model.__bambi_attrs__["offset_terms"].append(label)
-        return rv
+    if prior.zero_sum:
+        if not dims_factor:
+            raise ValueError("zero_sum=True is only supported for group-specific coefficients.")
+        return build_zero_sum_group(
+            prior, label, kwargs, dims, shape, len(dims_factor), effective_noncentered, model
+        )
     return build_coefficient_rv(prior, label, kwargs, dims, effective_noncentered, model)

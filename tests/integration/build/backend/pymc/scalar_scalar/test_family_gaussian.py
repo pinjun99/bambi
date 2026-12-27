@@ -643,7 +643,13 @@ def test_zero_sum_student_t_group_intercept():
     data = pd.DataFrame({"y": [0.0, 1.0, 2.0], "g": ["a", "b", "c"]})
     priors = {
         "Intercept": bmb.Prior("Normal", mu=0, sigma=2),
-        "1|g": bmb.Prior("StudentT", nu=5, mu=0, sigma=bmb.Prior("HalfNormal", sigma=1)),
+        "1|g": bmb.Prior(
+            "StudentT",
+            zero_sum=True,
+            nu=bmb.Prior("Uniform", lower=1, upper=9),
+            mu=0,
+            sigma=bmb.Prior("HalfNormal", sigma=1),
+        ),
     }
     model = bmb.Model("y ~ 1 + (1 | g)", data, priors=priors)
     model.build()
@@ -664,26 +670,83 @@ def test_zero_sum_student_t_group_intercept():
         logp, multivariate_t.logpdf(contrasts, shape=1.5 * np.eye(2), df=5)
     )
 
-    effects, scales, offsets = pm.draw(
-        [effect, scale, sampling_model["1|g_offset"]],
+    effects, scales, degrees, offsets = pm.draw(
+        [effect, scale, sampling_model["1|g_nu"], sampling_model["1|g_offset"]],
         draws=30_000,
         random_seed=1031,
     )
     np.testing.assert_allclose(effects.sum(axis=-1), 0, atol=1e-7)
     np.testing.assert_allclose(offsets, effects / scales[:, None])
 
-    # Conditional on the shared scale, each standardized group effect is Student-T(5).
+    # Each offset follows a Student-T with the degrees of freedom from that draw.
     probabilities = np.array([0.05, 0.25, 0.75, 0.95])
-    expected = np.broadcast_to(t.ppf(probabilities, df=5)[:, None], (probabilities.size, 3))
-    np.testing.assert_allclose(np.quantile(offsets, probabilities, axis=0), expected, rtol=0.07)
+    expected = np.broadcast_to(probabilities[:, None], (probabilities.size, 3))
+    np.testing.assert_allclose(
+        np.quantile(t.cdf(offsets, df=degrees[:, None]), probabilities, axis=0), expected, atol=0.01
+    )
 
-    prior = model.prior_predictive(draws=5, random_seed=1031)
+    prior = model.prior_predictive(draws=12_000, random_seed=1031)
     prior["posterior"] = prior["prior"].dataset
     new_data = pd.DataFrame({"g": ["a", "new"]})
     prediction = model.predict(prior, data=new_data, inplace=False, random_seed=1031)
     fitted_mean = prior.prior["Intercept"] + prior.prior["1|g"].isel(g_dim=0)
     np.testing.assert_allclose(prediction.predictions["mu"].isel(__obs__=0), fitted_mean)
-    assert np.isfinite(prediction.predictions["mu"].isel(__obs__=1)).all()
+    unseen_mean = prediction.predictions["mu"].isel(__obs__=1)
+    unseen_offset = (unseen_mean - prior.prior["Intercept"]) / prior.prior["1|g_sigma"]
+    # The conditional CDF is uniform when evaluated at a draw using its fitted scale and nu.
+    fitted_degrees = prior.prior["1|g_nu"].values
+    unseen_cdf = t.cdf(unseen_offset, df=fitted_degrees)
+    probabilities = [0.025, 0.05, 0.25, 0.75, 0.95, 0.975]
+    np.testing.assert_allclose(np.quantile(unseen_cdf, probabilities), probabilities, atol=0.009)
+    np.testing.assert_allclose(
+        np.quantile(unseen_cdf[fitted_degrees < 2], [0.05, 0.95]), [0.05, 0.95], atol=0.02
+    )
+
+
+@pytest.mark.parametrize("dist", ["Normal", "StudentT"])
+@pytest.mark.parametrize("family", ["gaussian", "categorical"])
+def test_zero_sum_group_slopes_with_fixed_scale(dist, family):
+    data = pd.DataFrame(
+        [(y, c, g, h) for y in range(3) for c in "abc" for g in "de" for h in "fg"],
+        columns=["y", "c", "g", "h"],
+    )
+    if family == "categorical":
+        data["y"] = pd.Categorical(data["y"])
+    args = {"nu": 5} if dist == "StudentT" else {}
+    prior = bmb.Prior(dist, zero_sum=True, sigma=2, **args)
+    model = bmb.Model("y ~ 0 + c + (0 + c | g:h)", data, family=family, priors={"c|g:h": prior})
+    model.build()
+    backend = model.backend.model
+    effect = backend["c|g:h"]
+    shape = (2, 2, 3, 2) if family == "categorical" else (2, 2, 3)
+    draws = pm.draw(effect, draws=10, random_seed=1031)
+    assert draws.shape == (10, *shape)
+    np.testing.assert_allclose(draws.sum(axis=(1, 2)), 0, atol=1e-7)
+    point = backend.initial_point()
+    assert point[backend.rvs_to_values[effect].name].shape == (3, *shape[2:])
+    assert np.isfinite(backend.compile_logp()(point))
+
+    prior_draws = model.prior_predictive(draws=5, random_seed=1031)
+    prior_draws["posterior"] = prior_draws["prior"].dataset
+    new_data = pd.DataFrame({"c": ["a"], "g": ["new"], "h": ["f"]})
+    prediction = model.predict(prior_draws, data=new_data, inplace=False, random_seed=1031)
+    draws = prediction.predictions[model.family.likelihood.parent]
+    assert draws.shape == ((1, 5, 1, 3) if family == "categorical" else (1, 5, 1))
+
+
+def test_zero_sum_requires_population_intercept():
+    data = pd.DataFrame({"y": [0.0, 1.0, 2.0], "g": ["a", "b", "c"]})
+    prior = bmb.Prior("StudentT", nu=5, sigma=bmb.Prior("HalfNormal", sigma=1))
+    model = bmb.Model("y ~ 0 + (1 | g)", data, priors={"1|g": prior})
+    model.build()
+    backend = model.backend.model
+    effect = backend["1|g"]
+    assert backend.initial_point()[backend.rvs_to_values[effect].name].shape == (3,)
+
+    prior.zero_sum = True
+    model = bmb.Model("y ~ 0 + (1 | g)", data, priors={"1|g": prior})
+    with pytest.raises(ValueError, match="matching population-level term"):
+        model.build()
 
 
 class TestCommonGroupSlopes(ModelComparison):
