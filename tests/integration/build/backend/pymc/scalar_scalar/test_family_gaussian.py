@@ -7,6 +7,7 @@ import pytensor.tensor as pt
 
 from formulae.transforms import BSpline, Polynomial, Scale
 from scipy.sparse import csr_matrix
+from scipy.stats import multivariate_t, t
 
 import bambi as bmb
 from bambi.backend.pymc.utils import loc_scale_transform, make_weighted_distribution
@@ -652,6 +653,37 @@ def test_zero_sum_student_t_group_intercept():
     point = sampling_model.initial_point()
     free_vector_shapes = [value.shape for value in point.values() if value.ndim > 0]
     assert free_vector_shapes == [(2,)]
+
+    effect = sampling_model["1|g"]
+    scale = sampling_model["1|g_sigma"]
+    contrasts = np.array([0.5, -1.25])
+    point[sampling_model.rvs_to_values[effect].name] = contrasts
+    point[sampling_model.rvs_to_values[scale].name] = np.log(2.5)
+    logp = sampling_model.compile_logp(vars=[effect])(point)
+    np.testing.assert_allclose(
+        logp, multivariate_t.logpdf(contrasts, shape=1.5 * np.eye(2), df=5)
+    )
+
+    effects, scales, offsets = pm.draw(
+        [effect, scale, sampling_model["1|g_offset"]],
+        draws=30_000,
+        random_seed=1031,
+    )
+    np.testing.assert_allclose(effects.sum(axis=-1), 0, atol=1e-7)
+    np.testing.assert_allclose(offsets, effects / scales[:, None])
+
+    # Conditional on the shared scale, each standardized group effect is Student-T(5).
+    probabilities = np.array([0.05, 0.25, 0.75, 0.95])
+    expected = np.broadcast_to(t.ppf(probabilities, df=5)[:, None], (probabilities.size, 3))
+    np.testing.assert_allclose(np.quantile(offsets, probabilities, axis=0), expected, rtol=0.07)
+
+    prior = model.prior_predictive(draws=5, random_seed=1031)
+    prior["posterior"] = prior["prior"].dataset
+    new_data = pd.DataFrame({"g": ["a", "new"]})
+    prediction = model.predict(prior, data=new_data, inplace=False, random_seed=1031)
+    fitted_mean = prior.prior["Intercept"] + prior.prior["1|g"].isel(g_dim=0)
+    np.testing.assert_allclose(prediction.predictions["mu"].isel(__obs__=0), fitted_mean)
+    assert np.isfinite(prediction.predictions["mu"].isel(__obs__=1)).all()
 
 
 class TestCommonGroupSlopes(ModelComparison):

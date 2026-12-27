@@ -11,7 +11,7 @@ from pymc.model.transform.basic import prune_vars_detached_from_observed
 from pymc.pytensorf import replace_vars_in_graphs, toposort_replace
 
 from bambi.backend.pymc.data import predictor_data_name, shape_common_data
-from bambi.backend.pymc.terms.coefs import NONCENTERED_DISTRIBUTIONS
+from bambi.backend.pymc.terms.coefs import NONCENTERED_DISTRIBUTIONS, ZERO_SUM_STUDENT_T
 from bambi.backend.pymc.terms.group_specific import flatten_group_axes, sparse_coefficient_block
 from bambi.backend.pymc.terms.info import GroupSpecificTermInfo
 
@@ -398,6 +398,11 @@ def _create_new_group_coefficients(
     """Create unregistered population draws for newly identified group levels."""
     node = rv.owner
     params = node.op.dist_params(node)
+    if type(node.op).__name__ == ZERO_SUM_STUDENT_T:
+        # New levels use the population marginal without changing the fitted contrasts.
+        nu, sigma, _ = params
+        return pm.StudentT.dist(nu=nu, sigma=sigma, size=n_new_groups)
+
     batch_ndim = rv.ndim - node.op.ndim_supp
 
     for index, param in enumerate(params):
