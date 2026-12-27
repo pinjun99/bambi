@@ -638,6 +638,22 @@ def test_noncentered_group_intercepts_with_fixed_scale(sleepstudy, dist, loc, sc
     assert_models_equivalent(actual, expected)
 
 
+def test_zero_sum_student_t_group_intercept():
+    data = pd.DataFrame({"y": [0.0, 1.0, 2.0], "g": ["a", "b", "c"]})
+    priors = {
+        "Intercept": bmb.Prior("Normal", mu=0, sigma=2),
+        "1|g": bmb.Prior("StudentT", nu=5, mu=0, sigma=bmb.Prior("HalfNormal", sigma=1)),
+    }
+    model = bmb.Model("y ~ 1 + (1 | g)", data, priors=priors)
+    model.build()
+    sampling_model = model.backend._sampling_model(omit_offsets=False)
+
+    # The varying intercept should have one free contrast per group beyond the first.
+    point = sampling_model.initial_point()
+    free_vector_shapes = [value.shape for value in point.values() if value.ndim > 0]
+    assert free_vector_shapes == [(2,)]
+
+
 class TestCommonGroupSlopes(ModelComparison):
     # Varying intercepts
     # Varying slopes
